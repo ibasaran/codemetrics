@@ -5,10 +5,34 @@ All notable changes to codemetrics are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `extra.Meta.MethodDiagnosesOmitted`, and a line in the console summary when it is non-zero.
+  Method-level diagnoses are produced for the worst `max(50, --top)` methods only, so on a large
+  repository the per-severity counts stop at the pool size; the report now says how many further
+  methods would have earned a diagnosis instead of leaving the count to be read as a total.
+
 ### Changed
 
+- The `TYPES BY LACK OF COHESION` table leaves out types with no instance state. Their LCOM4 equals
+  their method count by construction (a controller whose actions only forward to a base-class
+  helper, a static utility class), which the god-class and low-cohesion diagnoses already
+  acknowledged; the table ranked them first regardless.
+- The zone-of-pain exemption for data-holder namespaces recognizes three more shapes: a type whose
+  only methods are constructors, a type named `*Exception`, `*Enumeration` or `*Enum(s)`, and a type
+  derived from a base class so named (the class-based enumeration pattern). Namespaces of
+  exceptions and enumeration classes were reported as architectural rigidity with the advice to
+  "introduce abstractions".
+- An interface is no longer diagnosed as a hub. Its fan-out is the parameter and return types of
+  the contract it declares, not wiring to keep thin.
 - Roslyn (`Microsoft.CodeAnalysis.CSharp`) moves from 4.11.0 to 4.14.0, the last 4.x release, which
   brings the finished C# 13 parser and its fixes. No metric definition or golden value changed.
+
+### Fixed
+
+- A finding's location is the path relative to the analysis root (`src/Orders/Startup.cs:40`), in the
+  console report and in the JSON `location.file`. It was the bare file name, which cannot be told
+  apart, or opened, in a repository with several files of the same name.
 
 ## [0.1.2] - 2026-08-13
 

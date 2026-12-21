@@ -875,4 +875,74 @@ public class AnalyzerTests
         Assert.True(t.Lcom4 >= 8, $"precondition: LCOM4 should be high, was {t.Lcom4}");
         Assert.DoesNotContain(r.Diagnoses, d => d.Kind == "low-cohesion" && d.Subject == "ExternalAdapter");
     }
+
+    // ---- value/error namespaces are data-only, so they are exempt from the zone-of-pain diagnosis ----
+
+    [Fact]
+    public void ConcreteDataOnlyCoversConstructorOnlyExceptionAndEnumerationTypes()
+    {
+        const string source = """
+            namespace App.Errors
+            {
+                public class NotFoundException : System.Exception
+                {
+                    public NotFoundException(string message) : base(message) { }
+                    public string Describe() => Message;
+                }
+                public class Money
+                {
+                    public Money(int amount) { Amount = amount; }
+                    public int Amount { get; }
+                }
+                public abstract class Enumeration { }
+                public class Colors : Enumeration
+                {
+                    public static string Parse(string value) => value;
+                }
+                public class ColorEnumeration
+                {
+                    public static string Parse(string value) => value;
+                }
+            }
+            namespace App.Services
+            {
+                public class Pricing
+                {
+                    public Pricing(int rate) { Rate = rate; }
+                    public int Rate { get; }
+                    public int Apply(int amount) => amount * Rate;
+                }
+            }
+            """;
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = source });
+        // Money has only a constructor (it fills the data in); NotFoundException and ColorEnumeration carry
+        // a data-holder suffix; Colors is named freely but derives from Enumeration.
+        Assert.True(r.Namespaces.First(n => n.Name == "App.Errors").ConcreteDataOnly);
+        // A constructor does not hide real behavior: Pricing.Apply keeps its namespace a logic one.
+        Assert.False(r.Namespaces.First(n => n.Name == "App.Services").ConcreteDataOnly);
+    }
+
+    // ---- the bounded diagnosis pool reports what it leaves out ----
+
+    private static string DeepMethods(int count) =>
+        "namespace N;\npublic class Deep\n{\n" + string.Concat(Enumerable.Range(0, count).Select(i =>
+            $"    public void M{i}(int x) {{ if (x > 0) {{ if (x > 1) {{ if (x > 2) {{ if (x > 3) {{ System.Console.WriteLine(x); }} }} }} }} }}\n"))
+        + "}\n";
+
+    [Fact]
+    public void MetaCountsMethodDiagnosesBeyondTheCandidatePool()
+    {
+        // 60 deeply nested methods, a candidate pool of max(50, --top 50) = 50.
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = DeepMethods(60) });
+        Assert.Equal(50, r.Diagnoses.Count(d => d.Kind == "deep-nesting"));
+        Assert.Equal(10, r.Meta.MethodDiagnosesOmitted);
+    }
+
+    [Fact]
+    public void MetaReportsNoOmittedDiagnosesWhenThePoolHoldsThemAll()
+    {
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = DeepMethods(5) });
+        Assert.Equal(5, r.Diagnoses.Count(d => d.Kind == "deep-nesting"));
+        Assert.Equal(0, r.Meta.MethodDiagnosesOmitted);
+    }
 }

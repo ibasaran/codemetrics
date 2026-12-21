@@ -681,4 +681,81 @@ public class AppTests : IDisposable
             File.SetUnixFileMode(cfgPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
     }
+
+    // ---- locations are paths relative to the analysis root ----
+
+    [Fact]
+    public void ConsoleLocationsCarryTheRelativePath()
+    {
+        WriteSrc("sub/dir/src.cs", RichSource);
+
+        var (code, outp, _) = Run(_dir);
+
+        Assert.Equal(0, code);
+        // The bare file name is ambiguous in a repository with several files of the same name.
+        Assert.Contains("sub/dir/src.cs:", Section(outp, "DIAGNOSES", "METHODS BY CYCLOMATIC COMPLEXITY"));
+        Assert.Contains("sub/dir/src.cs:", Section(outp, "METHODS BY CYCLOMATIC COMPLEXITY", "METHODS BY COGNITIVE COMPLEXITY"));
+    }
+
+    [Fact]
+    public void JsonFindingLocationCarriesTheRelativePath()
+    {
+        WriteSrc("sub/dir/src.cs", RichSource);
+        var json = Path.Combine(_dir, "out.json");
+
+        var (code, _, _) = Run(_dir, "--json", json);
+
+        Assert.Equal(0, code);
+        using var doc = JsonDocument.Parse(File.ReadAllText(json));
+        var finding = doc.RootElement.GetProperty("findings").EnumerateArray()
+            .First(f => f.GetProperty("ruleId").GetString() == "deep-nesting");
+        Assert.Equal("sub/dir/src.cs", finding.GetProperty("location").GetProperty("file").GetString());
+    }
+
+    // ---- the summary says when method diagnoses were left out ----
+
+    [Fact]
+    public void SummaryNotesMethodDiagnosesLeftOutOfTheReport()
+    {
+        var methods = string.Concat(Enumerable.Range(0, 60).Select(i =>
+            $"    public void M{i}(int x) {{ if (x > 0) {{ if (x > 1) {{ if (x > 2) {{ if (x > 3) {{ System.Console.WriteLine(x); }} }} }} }} }}\n"));
+        WriteSrc("src.cs", "namespace N;\npublic class Deep\n{\n" + methods + "}\n");
+
+        var (code, outp, _) = Run(_dir);
+
+        Assert.Equal(0, code);
+        // 60 diagnosable methods, the pool keeps 50: the count in SUMMARY is a floor and must say so.
+        Assert.Contains("10 more method-level diagnoses not listed", outp);
+    }
+
+    // ---- the LCOM4 table ranks only types that have state to be incohesive about ----
+
+    [Fact]
+    public void CohesionTableLeavesOutStatelessTypes()
+    {
+        WriteSrc("src.cs", """
+            namespace N;
+            public class Forwarder
+            {
+                public int A(int x) => x;
+                public int B(int x) => x;
+                public int C(int x) => x;
+            }
+            public class Split
+            {
+                private int _a;
+                private int _b;
+                public int GetA() => _a;
+                public int GetB() => _b;
+            }
+            """);
+
+        var (code, outp, _) = Run(_dir);
+
+        Assert.Equal(0, code);
+        var table = Section(outp, "TYPES BY LACK OF COHESION (LCOM4)", "TYPES BY DEPTH OF INHERITANCE");
+        // Forwarder has no fields, so its LCOM4 of 3 is just its method count; Split's 2 is real.
+        Assert.Contains("Split", table);
+        Assert.DoesNotContain("Forwarder", table);
+    }
 }
