@@ -7,8 +7,24 @@ All notable changes to codemetrics are documented here. The format follows
 
 ### Changed
 
+- **LCOM4 counts inherited state.** Two methods that use the same instance field or property of a
+  base class are now connected, exactly as they would be by a field of their own. Inherited methods
+  and static members are not counted. A C# 12 primary-constructor parameter used by two methods
+  connects them the same way - it is the injected dependency a field would otherwise hold. LCOM4
+  can only go down for a type as a result; the golden values in `AnalyzerTests` did not change
+  because none of them exercised a base class or a primary constructor.
 - Roslyn (`Microsoft.CodeAnalysis.CSharp`) moves from 4.11.0 to 4.14.0, the last 4.x release, which
   brings the finished C# 13 parser and its fixes. No metric definition or golden value changed.
+
+### Fixed
+
+- LCOM4 keeps a call edge when overload resolution fails. A call to one of the type's own methods
+  with an argument of a type the compilation cannot see (any type from a NuGet package - only the
+  runtime's own assemblies are referenced) can bind to no overload; the edge was dropped and the
+  caller counted as a separate cluster. This inflated LCOM4 on real code considerably: a class
+  whose methods form one call chain measured 16 and now measures 2. Because the god-class and
+  low-cohesion diagnoses require a minimum LCOM4, expect fewer of them on a repository with
+  package dependencies.
 
 ## [0.1.2] - 2026-08-13
 
