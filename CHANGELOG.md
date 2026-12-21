@@ -5,10 +5,57 @@ All notable changes to codemetrics are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `extra.Meta.MethodDiagnosesOmitted`, and a line in the console summary when it is non-zero.
+  Method-level diagnoses are produced for the worst `max(50, --top)` methods only, so on a large
+  repository the per-severity counts stop at the pool size; the report now says how many further
+  methods would have earned a diagnosis instead of leaving the count to be read as a total.
+
 ### Changed
 
+- **LCOM4 counts inherited state.** Two methods that use the same instance field or property of a
+  base class are now connected, exactly as they would be by a field of their own. Inherited methods
+  and static members are not counted. A C# 12 primary-constructor parameter used by two methods
+  connects them the same way - it is the injected dependency a field would otherwise hold. LCOM4
+  can only go down for a type as a result; the golden values in `AnalyzerTests` did not change
+  because none of them exercised a base class or a primary constructor.
+- The `TYPES BY LACK OF COHESION` table leaves out types with no instance state. Their LCOM4 equals
+  their method count by construction (a controller whose actions only forward to a base-class
+  helper, a static utility class), which the god-class and low-cohesion diagnoses already
+  acknowledged; the table ranked them first regardless.
+- The zone-of-pain exemption for data-holder namespaces recognizes three more shapes: a type whose
+  only methods are constructors, a type named `*Exception`, `*Enumeration` or `*Enum(s)`, and a type
+  derived from a base class so named (the class-based enumeration pattern). Namespaces of
+  exceptions and enumeration classes were reported as architectural rigidity with the advice to
+  "introduce abstractions".
+- An interface is no longer diagnosed as a hub. Its fan-out is the parameter and return types of
+  the contract it declares, not wiring to keep thin.
 - Roslyn (`Microsoft.CodeAnalysis.CSharp`) moves from 4.11.0 to 4.14.0, the last 4.x release, which
   brings the finished C# 13 parser and its fixes. No metric definition or golden value changed.
+
+### Fixed
+
+- A `.csproj`, `.sln` or `.slnx` path is now analyzed as the directory that contains it, as the README
+  has always said. It used to be accepted and then matched no source, so the run reported
+  `0 analyzed` and exited 0 - indistinguishable from a clean repository. Any other file that is not a
+  `.cs` file is now an error (`unsupported path`, exit 2) for the same reason.
+- Numbers no longer follow the machine's culture. Under a comma-decimal locale the console report
+  printed `avg cyclomatic 2,57`, and the diagnosis detail - which is also the `message` of a JSON
+  finding - read `MI 18,7` / `D 1,00`, so the same repository produced different JSON on different
+  machines.
+- A finding's location is the path relative to the analysis root (`src/Orders/Startup.cs:40`), in the
+  console report and in the JSON `location.file`. It was the bare file name, which cannot be told
+  apart, or opened, in a repository with several files of the same name.
+- LCOM4 keeps a call edge when overload resolution fails. A call to one of the type's own methods
+  with an argument of a type the compilation cannot see (any type from a NuGet package - only the
+  runtime's own assemblies are referenced) can bind to no overload; the edge was dropped and the
+  caller counted as a separate cluster. This inflated LCOM4 on real code considerably: a class
+  whose methods form one call chain measured 16 and now measures 2. Because the god-class and
+  low-cohesion diagnoses require a minimum LCOM4, expect fewer of them on a repository with
+  package dependencies.
+- A bare file name (`codemetrics Foo.cs`, run from the file's directory) is analyzed instead of
+  failing with `error: The path is empty`.
 
 ## [0.1.2] - 2026-08-13
 

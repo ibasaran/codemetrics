@@ -681,4 +681,157 @@ public class AppTests : IDisposable
             File.SetUnixFileMode(cfgPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
     }
+
+    // ---- path argument: a project or solution file stands for its directory ----
+
+    [Theory]
+    [InlineData("App.sln")]
+    [InlineData("App.slnx")]
+    [InlineData("App.csproj")]
+    public void ProjectOrSolutionPathAnalyzesItsDirectory(string fileName)
+    {
+        WriteSrc("src/c.cs", "class C { void M() { } }");
+        var project = WriteSrc(fileName, "");
+
+        var (code, outp, _) = Run(project);
+
+        Assert.Equal(0, code);
+        // Before: the file was accepted, no source was discovered and the run reported "0 analyzed".
+        Assert.Contains("1 analyzed", outp);
+    }
+
+    [Fact]
+    public void UnsupportedFilePathReturns2()
+    {
+        var notes = WriteSrc("notes.txt", "not source");
+
+        var (code, _, err) = Run(notes);
+
+        Assert.Equal(2, code);
+        Assert.Contains("unsupported path", err);
+    }
+
+    // ---- output does not depend on the machine's culture ----
+
+    private static T WithCulture<T>(string name, Func<T> body)
+    {
+        var old = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo(name);
+        try { return body(); }
+        finally { System.Globalization.CultureInfo.CurrentCulture = old; }
+    }
+
+    [Fact]
+    public void ConsoleReportUsesDecimalPointUnderCommaDecimalCulture()
+    {
+        WriteSrc("src.cs", RichSource);
+
+        var (code, outp, _) = WithCulture("tr-TR", () => Run(_dir));
+
+        Assert.Equal(0, code);
+        // Cyclomatic 1+1+1+5+1 over 5 methods. A comma-decimal culture used to print "1,8".
+        Assert.Contains("avg cyclomatic         1.8", outp);
+        var namespaces = outp[outp.IndexOf("NAMESPACES", StringComparison.Ordinal)..];
+        Assert.Contains("0.00", namespaces);
+        Assert.DoesNotContain("0,00", namespaces);
+    }
+
+    // ---- locations are paths relative to the analysis root ----
+
+    [Fact]
+    public void ConsoleLocationsCarryTheRelativePath()
+    {
+        WriteSrc("sub/dir/src.cs", RichSource);
+
+        var (code, outp, _) = Run(_dir);
+
+        Assert.Equal(0, code);
+        // The bare file name is ambiguous in a repository with several files of the same name.
+        Assert.Contains("sub/dir/src.cs:", Section(outp, "DIAGNOSES", "METHODS BY CYCLOMATIC COMPLEXITY"));
+        Assert.Contains("sub/dir/src.cs:", Section(outp, "METHODS BY CYCLOMATIC COMPLEXITY", "METHODS BY COGNITIVE COMPLEXITY"));
+    }
+
+    [Fact]
+    public void JsonFindingLocationCarriesTheRelativePath()
+    {
+        WriteSrc("sub/dir/src.cs", RichSource);
+        var json = Path.Combine(_dir, "out.json");
+
+        var (code, _, _) = Run(_dir, "--json", json);
+
+        Assert.Equal(0, code);
+        using var doc = JsonDocument.Parse(File.ReadAllText(json));
+        var finding = doc.RootElement.GetProperty("findings").EnumerateArray()
+            .First(f => f.GetProperty("ruleId").GetString() == "deep-nesting");
+        Assert.Equal("sub/dir/src.cs", finding.GetProperty("location").GetProperty("file").GetString());
+    }
+
+    // ---- the summary says when method diagnoses were left out ----
+
+    [Fact]
+    public void SummaryNotesMethodDiagnosesLeftOutOfTheReport()
+    {
+        var methods = string.Concat(Enumerable.Range(0, 60).Select(i =>
+            $"    public void M{i}(int x) {{ if (x > 0) {{ if (x > 1) {{ if (x > 2) {{ if (x > 3) {{ System.Console.WriteLine(x); }} }} }} }} }}\n"));
+        WriteSrc("src.cs", "namespace N;\npublic class Deep\n{\n" + methods + "}\n");
+
+        var (code, outp, _) = Run(_dir);
+
+        Assert.Equal(0, code);
+        // 60 diagnosable methods, the pool keeps 50: the count in SUMMARY is a floor and must say so.
+        Assert.Contains("10 more method-level diagnoses not listed", outp);
+    }
+
+    // ---- the LCOM4 table ranks only types that have state to be incohesive about ----
+
+    [Fact]
+    public void CohesionTableLeavesOutStatelessTypes()
+    {
+        WriteSrc("src.cs", """
+            namespace N;
+            public class Forwarder
+            {
+                public int A(int x) => x;
+                public int B(int x) => x;
+                public int C(int x) => x;
+            }
+            public class Split
+            {
+                private int _a;
+                private int _b;
+                public int GetA() => _a;
+                public int GetB() => _b;
+            }
+            """);
+
+        var (code, outp, _) = Run(_dir);
+
+        Assert.Equal(0, code);
+        var table = Section(outp, "TYPES BY LACK OF COHESION (LCOM4)", "TYPES BY DEPTH OF INHERITANCE");
+        // Forwarder has no fields, so its LCOM4 of 3 is just its method count; Split's 2 is real.
+        Assert.Contains("Split", table);
+        Assert.DoesNotContain("Forwarder", table);
+    }
+
+    [Fact]
+    public void BareFileNameInTheCurrentDirectoryIsAnalyzed()
+    {
+        WriteSrc("c.cs", "class C { void M() { } }");
+        var old = Directory.GetCurrentDirectory();
+        Directory.SetCurrentDirectory(_dir);
+        try
+        {
+            // "c.cs" has no directory part; resolving paths against it used to fail with
+            // "The path is empty" and exit 2.
+            var (code, outp, err) = Run("c.cs");
+
+            Assert.Equal("", err);
+            Assert.Equal(0, code);
+            Assert.Contains("1 analyzed", outp);
+        }
+        finally
+        {
+            Directory.SetCurrentDirectory(old);
+        }
+    }
 }

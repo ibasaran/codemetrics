@@ -100,7 +100,8 @@ public static class RepositoryAnalyzer
         var summary = global.BuildSummary(typeCount: 0);
         var diagnoses = BuildDiagnoses(global.Flagged(), Array.Empty<TypeMetric>(), Array.Empty<NamespaceMetric>());
         var severityBreaches = CountSeverityGateBreaches(diagnoses, options.FailOnSeverity);
-        var meta = BuildMeta(options, counters, global.FileCount, global.GateBreaches + severityBreaches);
+        var meta = BuildMeta(options, counters, global.FileCount, global.GateBreaches + severityBreaches,
+            global.OmittedMethodDiagnoses());
         return new AnalysisReport(meta, summary, global.Offenders(),
             Array.Empty<TypeMetric>(), Array.Empty<NamespaceMetric>(), diagnoses, exceptions.Notices());
     }
@@ -165,11 +166,12 @@ public static class RepositoryAnalyzer
         var diagnoses = BuildDiagnoses(global.Flagged(), typeMetrics, namespaceMetrics);
         int severityBreaches = CountSeverityGateBreaches(diagnoses, options.FailOnSeverity);
         var meta = BuildMeta(options, counters, global.FileCount,
-            global.GateBreaches + typeGateBreaches + severityBreaches);
+            global.GateBreaches + typeGateBreaches + severityBreaches, global.OmittedMethodDiagnoses());
         return new AnalysisReport(meta, summary, global.Offenders(), typeMetrics, namespaceMetrics, diagnoses, exceptions.Notices());
     }
 
-    private static Meta BuildMeta(CliOptions options, Counters counters, int analyzed, int gateBreaches)
+    private static Meta BuildMeta(
+        CliOptions options, Counters counters, int analyzed, int gateBreaches, int methodDiagnosesOmitted)
         => new(
             "codemetrics",
             typeof(RepositoryAnalyzer).Assembly.GetName().Version?.ToString() ?? "0.0.0",
@@ -181,7 +183,8 @@ public static class RepositoryAnalyzer
             analyzed,
             counters.Duplicates,
             counters.ReadFailures,
-            gateBreaches);
+            gateBreaches,
+            methodDiagnosesOmitted);
 
     /// <summary>Method diagnoses come from the flagged set; type/namespace from the full (O(types)) lists.</summary>
     private static List<Diagnosis> BuildDiagnoses(
@@ -315,6 +318,7 @@ public static class RepositoryAnalyzer
         data.WeightedMethods += metric.Cyclomatic;
         data.Maintainabilities.Add(metric.MaintainabilityIndex);
         data.MethodCount++;
+        if (memberDecl is not ConstructorDeclarationSyntax) data.BehaviorMethodCount++;
     }
 
     // ---- Per-type semantic extraction: compact facts only, model released after the tree. ----
@@ -491,6 +495,8 @@ public static class RepositoryAnalyzer
     private static void CollectLcom(
         TypeData data, TypeDeclarationSyntax node, SemanticModel model, INamedTypeSymbol self)
     {
+        var inherited = ResolvedBaseTypes(self);
+
         foreach (var member in node.Members)
         {
             SyntaxNode? body;
@@ -513,29 +519,69 @@ public static class RepositoryAnalyzer
             var entry = new LcomMethod(symbol);
             foreach (var n in body.DescendantNodes())
             {
-                var target = model.GetSymbolInfo(n).Symbol;
-                // Normalize every accessed member/callee to its OriginalDefinition before comparing the
-                // containing type and before recording the edge. Inside a generic class C<T> a member
-                // access or self-call surfaces as a *constructed* symbol (member of C<int>, or the
-                // constructed method Helper<int>), which is not Default-equal to the declared C<T> /
-                // Helper<T>. Without this, member-sharing and self-call edges through generics were
-                // silently dropped, inflating LCOM4. The declared symbols indexed in Lcom4
-                // are original definitions, so we key edges the same way.
-                switch (target)
-                {
-                    case IFieldSymbol f when SymbolEqualityComparer.Default.Equals(f.ContainingType?.OriginalDefinition, self):
-                        entry.Members.Add(f.OriginalDefinition);
-                        break;
-                    case IPropertySymbol p when SymbolEqualityComparer.Default.Equals(p.ContainingType?.OriginalDefinition, self):
-                        entry.Members.Add(p.OriginalDefinition);
-                        break;
-                    case IMethodSymbol callee when SymbolEqualityComparer.Default.Equals(callee.ContainingType?.OriginalDefinition, self):
-                        entry.Calls.Add(callee.OriginalDefinition);
-                        break;
-                }
+                // A call whose arguments involve a type the compilation cannot see (an external package)
+                // can fail overload resolution: the call has no bound symbol, only candidates. They are
+                // still this call's targets, so the edge is kept rather than dropped.
+                var info = model.GetSymbolInfo(n);
+                if (info.Symbol is { } target) RecordLcomTarget(entry, target, self, inherited);
+                else foreach (var candidate in info.CandidateSymbols) RecordLcomTarget(entry, candidate, self, inherited);
             }
             data.LcomMethods.Add(entry);
         }
+    }
+
+    /// <summary>
+    /// Records what one referenced symbol means for a method's cohesion: a member of the type itself is a
+    /// shared member (field/property) or a call edge (method), and an inherited instance field or
+    /// property is shared state as well.
+    /// </summary>
+    private static void RecordLcomTarget(
+        LcomMethod entry, ISymbol target, INamedTypeSymbol self, HashSet<ISymbol> inherited)
+    {
+        if (target.ContainingType?.OriginalDefinition is not { } owner) return;
+
+        // Normalize every accessed member/callee to its OriginalDefinition before comparing the
+        // containing type and before recording the edge. Inside a generic class C<T> a member
+        // access or self-call surfaces as a *constructed* symbol (member of C<int>, or the
+        // constructed method Helper<int>), which is not Default-equal to the declared C<T> /
+        // Helper<T>. Without this, member-sharing and self-call edges through generics were
+        // silently dropped, inflating LCOM4. The declared symbols indexed in Lcom4
+        // are original definitions, so we key edges the same way.
+        if (SymbolEqualityComparer.Default.Equals(owner, self))
+        {
+            if (target is IFieldSymbol or IPropertySymbol) entry.Members.Add(target.OriginalDefinition);
+            else if (target is IMethodSymbol) entry.Calls.Add(target.OriginalDefinition);
+            // A primary-constructor parameter used in a method is captured instance state - the same
+            // injected dependency a `private readonly` field would hold, and already counted as a field
+            // by PopulateDeclFacts. Two methods that use the same one share it.
+            else if (IsPrimaryConstructorParameter(target)) entry.Members.Add(target);
+            return;
+        }
+
+        // Inherited state is state too: two methods that both use a protected field or property of a
+        // base class are related by it exactly as they would be by a field of their own. Inherited
+        // methods are deliberately not counted - calling the same base helper (a controller's Ok())
+        // says nothing about whether two methods belong together.
+        if (target is IFieldSymbol or IPropertySymbol && !target.IsStatic && inherited.Contains(owner))
+            entry.Members.Add(target.OriginalDefinition);
+    }
+
+    /// <summary>True for a parameter of a C# 12 primary constructor (one declared on the type itself).</summary>
+    private static bool IsPrimaryConstructorParameter(ISymbol symbol)
+        => symbol is IParameterSymbol { ContainingSymbol: IMethodSymbol { MethodKind: MethodKind.Constructor } ctor }
+           && ctor.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is TypeDeclarationSyntax);
+
+    /// <summary>
+    /// The base classes of <paramref name="type"/> the compilation can see, nearest first. An unresolved
+    /// base (a type from a package that is not referenced) exposes no members, so it is left out.
+    /// </summary>
+    private static HashSet<ISymbol> ResolvedBaseTypes(INamedTypeSymbol type)
+    {
+        var bases = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        for (var bt = type.BaseType; bt is not null; bt = bt.BaseType)
+            if (bt.TypeKind != TypeKind.Error)
+                bases.Add(bt.OriginalDefinition);
+        return bases;
     }
 
     // ---- Reduce: cross-type relationships computed once from the accumulated compact facts. ----
@@ -666,7 +712,7 @@ public static class RepositoryAnalyzer
             set.Add(data.TypeKey);
             counts[data.Namespace]++;
             if (data.IsAbstract) abstractCounts[data.Namespace]++;
-            if (!Diagnostics.LooksLikeDataType(data.Name, data.Kind, data.MethodCount))
+            if (!Diagnostics.LooksLikeDataType(data.Name, data.Kind, data.BehaviorMethodCount, SimpleName(data.BaseTypeKey)))
                 dataOnly[data.Namespace] = false;
         }
 
@@ -802,6 +848,9 @@ public static class RepositoryAnalyzer
     private static string RelativePath(string root, string file)
     {
         var baseDir = Directory.Exists(root) ? root : Path.GetDirectoryName(root) ?? root;
+        // A bare file name ("Foo.cs", run from the file's own directory) has an empty directory part,
+        // which GetRelativePath rejects: the base is then the current directory.
+        if (baseDir.Length == 0) baseDir = ".";
         return Path.GetRelativePath(baseDir, file).Replace('\\', '/');
     }
 
@@ -863,6 +912,15 @@ public static class RepositoryAnalyzer
 
     private static string Key(ISymbol symbol) => symbol.OriginalDefinition.ToDisplayString();
 
+    /// <summary>The unqualified, non-generic name of a type key ("A.B.Base&lt;T&gt;" -> "Base"), or null.</summary>
+    private static string? SimpleName(string? typeKey)
+    {
+        if (typeKey is null) return null;
+        int generic = typeKey.IndexOf('<');
+        var name = generic >= 0 ? typeKey[..generic] : typeKey;
+        return name[(name.LastIndexOf('.') + 1)..];
+    }
+
     private static string NamespaceOf(INamedTypeSymbol symbol)
         => symbol.ContainingNamespace is { IsGlobalNamespace: false } ns
             ? ns.ToDisplayString()
@@ -888,6 +946,8 @@ public static class RepositoryAnalyzer
         public readonly HashSet<string> ReferencedKeys = new();
         public int WeightedMethods;
         public int MethodCount;
+        /// <summary>Methods other than constructors: what separates a logic type from a data holder.</summary>
+        public int BehaviorMethodCount;
         public readonly List<double> Maintainabilities = new();
         public readonly List<LcomMethod> LcomMethods = new();
 
@@ -915,6 +975,7 @@ public static class RepositoryAnalyzer
             Sloc += other.Sloc;
             WeightedMethods += other.WeightedMethods;
             MethodCount += other.MethodCount;
+            BehaviorMethodCount += other.BehaviorMethodCount;
             ReferencedKeys.UnionWith(other.ReferencedKeys);
             Maintainabilities.AddRange(other.Maintainabilities);
             LcomMethods.AddRange(other.LcomMethods);
@@ -941,6 +1002,8 @@ public static class RepositoryAnalyzer
         public int FileCount;
         public int TotalSloc;
         public int GateBreaches;
+        /// <summary>Every method that earns a diagnosis, including those the bounded pool then evicts.</summary>
+        public int DiagnosableMethods;
 
         private readonly TopN _byCyclomatic;
         private readonly TopN _byCognitive;
@@ -1003,7 +1066,11 @@ public static class RepositoryAnalyzer
             _byCyclomatic.Add(m);
             _byCognitive.Add(m);
             _byLowestMi.Add(m);
-            if (Diagnostics.ShouldFlag(m)) _flagged.Add(m);
+            if (Diagnostics.ShouldFlag(m))
+            {
+                _flagged.Add(m);
+                if (Diagnostics.ForMethod(m) is not null) DiagnosableMethods++;
+            }
             EvalGate(m);
         }
 
@@ -1035,11 +1102,19 @@ public static class RepositoryAnalyzer
             FileCount += other.FileCount;
             TotalSloc += other.TotalSloc;
             GateBreaches += other.GateBreaches;
+            DiagnosableMethods += other.DiagnosableMethods;
             foreach (var m in other._byCyclomatic.Items) _byCyclomatic.Add(m);
             foreach (var m in other._byCognitive.Items) _byCognitive.Add(m);
             foreach (var m in other._byLowestMi.Items) _byLowestMi.Add(m);
             foreach (var m in other._flagged.Items) _flagged.Add(m);
         }
+
+        /// <summary>
+        /// Method diagnoses that exist but are not reported because the candidate pool is bounded. The
+        /// report states this number so a count that stops at the pool size is not read as the total.
+        /// </summary>
+        public int OmittedMethodDiagnoses()
+            => DiagnosableMethods - _flagged.Items.Count(m => Diagnostics.ForMethod(m) is not null);
 
         public List<MethodMetric> Flagged() => _flagged.Items
             .OrderByDescending(m => Diagnostics.MethodSeverity(m))

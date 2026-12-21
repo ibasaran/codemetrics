@@ -130,7 +130,13 @@ public static class Diagnostics
     private static string Over(int v, int t) => v >= t ? $" (>={t})" : "";
 
     /// <summary>Appends <c>" (&lt;t)"</c> when <paramref name="v"/> is below the threshold <paramref name="t"/>.</summary>
-    private static string Under(double v, double t) => v < t ? $" (<{t:0})" : "";
+    private static string Under(double v, double t) => v < t ? Inv($" (<{t:0})") : "";
+
+    /// <summary>
+    /// Formats with the invariant culture. Diagnosis details are part of the JSON output and are read by
+    /// scripts, so a fractional value must not switch to a decimal comma under a comma-decimal locale.
+    /// </summary>
+    private static string Inv(FormattableString text) => FormattableString.Invariant(text);
 
     // ---- Test-code detection: test classes legitimately have many independent methods (high LCOM4)
     // and broad coupling, so they are excluded from *diagnoses* (their raw metrics still appear). ----
@@ -166,7 +172,9 @@ public static class Diagnostics
     public static Diagnosis? ForMethod(MethodMetric m)
     {
         if (IsTestContext(m.File, m.Namespace, m.Type)) return null;
-        var loc = $"{System.IO.Path.GetFileName(m.File)}:{m.StartLine}";
+        // Root-relative path, not the bare file name: it is the JSON finding location and the key the
+        // reader jumps to, and file names repeat across a large repository.
+        var loc = $"{m.File}:{m.StartLine}";
         var subject = $"{m.Type}.{m.Name}";
 
         // Flat dispatch table: a high cyclomatic count driven by a big switch / switch-expression,
@@ -193,7 +201,7 @@ public static class Diagnostics
                 Max(Cyclomatic(m.Cyclomatic), Cognitive(m.Cognitive), Maintainability(m.MaintainabilityIndex)),
                 subject, loc,
                 $"cyclomatic {m.Cyclomatic}{Over(m.Cyclomatic, 21)}, cognitive {m.Cognitive}{Over(m.Cognitive, 25)}, " +
-                $"MI {m.MaintainabilityIndex:0.0}{Under(m.MaintainabilityIndex, 30)}");
+                Inv($"MI {m.MaintainabilityIndex:0.0}") + Under(m.MaintainabilityIndex, 30));
 
         // General "complex method" - evaluated BEFORE the deep-nesting / long-parameter-list labels
         // so a High/Critical-band method reports its true severity instead of being masked by a
@@ -205,7 +213,7 @@ public static class Diagnostics
         if (band >= Severity.High)
             return new Diagnosis("complex-method", "Complex method", band, subject, loc,
                 $"cyclomatic {m.Cyclomatic}{Over(m.Cyclomatic, 21)}, cognitive {m.Cognitive}{Over(m.Cognitive, 25)}, " +
-                $"MI {m.MaintainabilityIndex:0.0}{Under(m.MaintainabilityIndex, 20)}");
+                Inv($"MI {m.MaintainabilityIndex:0.0}") + Under(m.MaintainabilityIndex, 20));
 
         if (m.MaxNesting >= 4)
             return new Diagnosis("deep-nesting", "Deeply nested method",
@@ -234,8 +242,8 @@ public static class Diagnostics
         if (IsTestContext(t.File, t.Namespace, t.Name)) yield break;
         // file:line locus (line 0 when the caller did not model a source location, e.g. unit tests).
         var loc = t.StartLine > 0
-            ? $"{System.IO.Path.GetFileName(t.File)}:{t.StartLine}"
-            : System.IO.Path.GetFileName(t.File);
+            ? $"{t.File}:{t.StartLine}"
+            : t.File;
 
         var godClass = GodClassDiagnosis(t, loc);
         if (godClass is not null) yield return godClass;
@@ -375,6 +383,9 @@ public static class Diagnostics
     private static Diagnosis? HubDiagnosis(TypeMetric t, string loc, bool isGodClass, bool isLowCohesion)
     {
         const int HubCouplingFloor = 20, HubWmcCeiling = 50;
+        // An interface wires nothing: its fan-out is the parameter and return types of the contract it
+        // declares (a typed HTTP client with one method per endpoint), not a facade to keep thin.
+        if (t.Kind.Equals("interface", StringComparison.OrdinalIgnoreCase)) return null;
         if (isGodClass || isLowCohesion
             || t.InRepoCoupling < HubCouplingFloor || t.WeightedMethods >= HubWmcCeiling) return null;
         return new Diagnosis("hub", "Hub / high fan-out",
@@ -392,23 +403,33 @@ public static class Diagnostics
         "Options", "Option", "Config", "Configuration", "Settings", "Setting",
         "Dto", "Dtos", "Request", "Response", "Model", "Models", "Record",
         "Validator", "Args", "Parameters", "Params", "Poco", "Constants",
+        // Value vocabularies and error types: enumeration classes (the class-based enum pattern) and
+        // exceptions are concrete by nature and exist to be referenced from everywhere.
+        "Enum", "Enums", "Enumeration", "Exception",
     };
 
     /// <summary>
     /// True when a type is shaped like a data holder rather than a logic type: an enum, a type with no
-    /// methods (a pure POCO / positional record), or a type whose name carries a data-bag suffix
+    /// methods besides its constructors (a pure POCO / positional record - a constructor only fills the
+    /// data in, it is not behavior), or a type whose name carries a data-bag suffix
     /// (Options/Config/Settings/Dto/Request/Response/Model/Record/Validator/...). Used to recognize an
     /// options/DTO namespace, which is *supposed* to be concrete and depended on - so it must not be
     /// flagged as architectural rigidity ("introduce abstractions to invert dependencies" is anti-advice
     /// for a config-POCO bag). Deliberately narrow: a single logic-bearing type in a namespace makes it
     /// not data-only, so genuine rigid namespaces (services/controllers/infrastructure) are unaffected.
+    /// <paramref name="methodCount"/> excludes constructors. <paramref name="baseTypeName"/> is the simple
+    /// name of the base class, if any: a type derived from <c>Enumeration</c> or <c>Exception</c> is a
+    /// value or an error whatever it is itself called.
     /// </summary>
-    public static bool LooksLikeDataType(string name, string kind, int methodCount)
+    public static bool LooksLikeDataType(string name, string kind, int methodCount, string? baseTypeName = null)
     {
         if (kind.Equals("enum", StringComparison.OrdinalIgnoreCase)) return true;
         if (methodCount == 0) return true; // no behavior - a pure data holder
-        return DataTypeSuffixes.Any(suffix => name.EndsWith(suffix, StringComparison.Ordinal));
+        return HasDataSuffix(name) || (baseTypeName is not null && HasDataSuffix(baseTypeName));
     }
+
+    private static bool HasDataSuffix(string name)
+        => DataTypeSuffixes.Any(suffix => name.EndsWith(suffix, StringComparison.Ordinal));
 
     /// <summary>Namespace-level conclusion, or null. Skips test namespaces and phantom tiny namespaces.</summary>
     public static Diagnosis? ForNamespace(NamespaceMetric n)
@@ -425,7 +446,7 @@ public static class Diagnostics
             return new Diagnosis("architectural-rigidity", "Architectural rigidity (zone of pain)",
                 n.DistanceFromMainSequence >= 0.8 ? Severity.High : Severity.Medium,
                 n.Name, n.Name,
-                $"D {n.DistanceFromMainSequence:0.00}, Ca {n.AfferentCoupling}, abstractness {n.Abstractness:0.00} - concrete and widely depended on");
+                Inv($"D {n.DistanceFromMainSequence:0.00}, Ca {n.AfferentCoupling}, abstractness {n.Abstractness:0.00} - concrete and widely depended on"));
 
         return null;
     }

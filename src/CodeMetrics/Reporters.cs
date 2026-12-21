@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace CodeMetrics;
 
 // S109 (magic numbers): the literals here are fixed table column widths / padding for console layout
@@ -24,9 +26,9 @@ public static class ConsoleReporter
         Console.WriteLine($"  types                  {s.Types}");
         Console.WriteLine($"  methods                {s.Methods}");
         Console.WriteLine($"  source lines           {s.TotalSloc}");
-        Console.WriteLine($"  avg cyclomatic         {s.AverageCyclomatic}");
-        Console.WriteLine($"  avg cognitive          {s.AverageCognitive}");
-        Console.WriteLine($"  avg maintainability    {s.AverageMaintainabilityIndex}");
+        Console.WriteLine(Inv($"  avg cyclomatic         {s.AverageCyclomatic}"));
+        Console.WriteLine(Inv($"  avg cognitive          {s.AverageCognitive}"));
+        Console.WriteLine(Inv($"  avg maintainability    {s.AverageMaintainabilityIndex}"));
         Console.WriteLine($"  max cyclomatic         {s.MaxCyclomatic}");
         Console.WriteLine($"  max cognitive          {s.MaxCognitive}");
         Console.WriteLine();
@@ -50,7 +52,7 @@ public static class ConsoleReporter
         MethodTable(
             "METHODS BY LOWEST MAINTAINABILITY INDEX",
             result.Offenders.ByLowestMaintainability, s.Methods, top,
-            m => m.MaintainabilityIndex.ToString("0.0"),
+            m => m.MaintainabilityIndex.ToString("0.0", CultureInfo.InvariantCulture),
             m => Diagnostics.Maintainability(m.MaintainabilityIndex));
 
         Table(
@@ -63,7 +65,10 @@ public static class ConsoleReporter
 
         Table(
             "TYPES BY LACK OF COHESION (LCOM4)",
-            result.Types.Where(t => t.Lcom4 > 1).OrderByDescending(t => t.Lcom4)
+            // Stateless types are left out: with no instance state to share, every method is its own
+            // component and LCOM4 equals the method count by construction (a controller that only forwards
+            // to a base-class helper, a static utility class). The diagnoses apply the same guard.
+            result.Types.Where(t => t.Lcom4 > 1 && t.FieldCount >= 1).OrderByDescending(t => t.Lcom4)
                 .ThenBy(t => t.Namespace, StringComparer.Ordinal).ThenBy(t => t.Name, StringComparer.Ordinal), top,
             t => (t.Lcom4.ToString(), t.Name, t.Namespace),
             t => Diagnostics.Lcom4(t.Lcom4),
@@ -79,7 +84,7 @@ public static class ConsoleReporter
 
         NamespaceTable(result.Namespaces, top);
 
-        SummarySection(result.Diagnoses, s.Types, meta.GateBreaches);
+        SummarySection(result.Diagnoses, s.Types, meta.GateBreaches, meta.MethodDiagnosesOmitted);
     }
 
     /// <summary>
@@ -87,7 +92,8 @@ public static class ConsoleReporter
     /// types, plus a note when a `--fail-on` gate was tripped. Counts come from the (severity-ranked)
     /// diagnosis list already rendered above.
     /// </summary>
-    private static void SummarySection(IReadOnlyList<Diagnosis> diagnoses, int types, int gateBreaches)
+    private static void SummarySection(
+        IReadOnlyList<Diagnosis> diagnoses, int types, int gateBreaches, int methodDiagnosesOmitted)
     {
         Line('=');
         Console.WriteLine("SUMMARY");
@@ -105,6 +111,10 @@ public static class ConsoleReporter
         parts.Add($"{low} low");
 
         Console.WriteLine($"  {diagnoses.Count} diagnoses ({string.Join(", ", parts)}) across {types} types");
+        if (methodDiagnosesOmitted > 0)
+            Console.WriteLine(
+                $"  {methodDiagnosesOmitted} more method-level diagnoses not listed " +
+                "(only the worst methods are kept; raise --top to list more)");
         if (gateBreaches > 0)
             Console.WriteLine($"  {gateBreaches} finding(s) tripped the --fail-on gate");
         Console.WriteLine();
@@ -247,12 +257,16 @@ public static class ConsoleReporter
         foreach (var n in shown)
             Console.WriteLine(
                 $"  {n.AfferentCoupling,4} {n.EfferentCoupling,4} " +
-                $"{n.Instability,5:0.00} {n.Abstractness,5:0.00} {n.DistanceFromMainSequence,5:0.00}  {n.Name}");
+                Inv($"{n.Instability,5:0.00} {n.Abstractness,5:0.00} {n.DistanceFromMainSequence,5:0.00}  {n.Name}"));
         TruncationFooter(shown.Count, namespaces.Count, top);
         Console.WriteLine();
     }
 
-    private static string Where(string file, int line) => $"{Path.GetFileName(file)}:{line}";
+    // The path relative to the analysis root, not the bare file name: a large repository has many
+    // files that share a name (Startup.cs, Program.cs), and only the path tells them apart.
+    private static string Where(string file, int line) => $"{file}:{line}";
+
+    private static string Inv(FormattableString text) => FormattableString.Invariant(text);
 
     private static void Line(char c) => Console.WriteLine(new string(c, 64));
 }

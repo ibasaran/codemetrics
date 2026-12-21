@@ -875,4 +875,167 @@ public class AnalyzerTests
         Assert.True(t.Lcom4 >= 8, $"precondition: LCOM4 should be high, was {t.Lcom4}");
         Assert.DoesNotContain(r.Diagnoses, d => d.Kind == "low-cohesion" && d.Subject == "ExternalAdapter");
     }
+
+    // ---- LCOM4 counts inherited state as shared state ----
+
+    private const string InheritedMembers = """
+        namespace N;
+        public class Base
+        {
+            protected int State;
+            protected int Limit { get; set; }
+            protected static int Shared;
+            protected int Send(int x) => x;
+        }
+        public class UsesField : Base
+        {
+            public int Read() => State;
+            public void Write() { State = 1; }
+            public int Unrelated() => 3;
+        }
+        public class UsesProperty : Base
+        {
+            public int Read() => Limit;
+            public void Write() { Limit = 1; }
+        }
+        public class UsesStaticOrMethod : Base
+        {
+            public int A() => Shared;
+            public int B() => Shared;
+            public int C(int x) => Send(x);
+            public int D(int x) => Send(x);
+        }
+        """;
+
+    [Fact]
+    public void Lcom4UnionsMethodsThroughInheritedField()
+    {
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = InheritedMembers });
+        // Read & Write share the inherited State (before: each was its own component, LCOM4 3);
+        // Unrelated touches nothing => 2.
+        Assert.Equal(2, TypeNamed(r, "UsesField").Lcom4);
+    }
+
+    [Fact]
+    public void Lcom4UnionsMethodsThroughInheritedProperty()
+    {
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = InheritedMembers });
+        Assert.Equal(1, TypeNamed(r, "UsesProperty").Lcom4); // before: 2
+    }
+
+    [Fact]
+    public void Lcom4IgnoresInheritedStaticsAndInheritedMethods()
+    {
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = InheritedMembers });
+        // A static is not instance state, and calling the same base-class helper does not make two
+        // methods belong together - all four stay separate.
+        Assert.Equal(4, TypeNamed(r, "UsesStaticOrMethod").Lcom4);
+    }
+
+    [Fact]
+    public void Lcom4KeepsCallEdgeWhenOverloadResolutionFails()
+    {
+        const string source = """
+            namespace N;
+            public class C
+            {
+                private int _a;
+                public void Entry(Missing value) { Helper(value); }
+                private void Helper(int x) { _a = x; }
+                private void Helper(string s) { _a = s.Length; }
+            }
+            """;
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = source });
+        // `Missing` is not a type the compilation knows, so Helper(value) binds to neither overload and
+        // carries only candidates. Entry still calls Helper: one cluster (before: Entry stood apart, 2).
+        Assert.Equal(1, TypeNamed(r, "C").Lcom4);
+    }
+
+    [Fact]
+    public void Lcom4UnionsMethodsThroughPrimaryConstructorParameter()
+    {
+        const string source = """
+            namespace N;
+            public class Handler(int dependency)
+            {
+                public int A() => dependency;
+                public int B() => dependency + 1;
+                public int Unrelated() => 3;
+            }
+            """;
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = source });
+        // A & B share the captured primary-constructor parameter, as they would a field holding it
+        // (before: 3 - the parameter is counted as a field but was not a shared member).
+        Assert.Equal(2, TypeNamed(r, "Handler").Lcom4);
+    }
+
+    // ---- value/error namespaces are data-only, so they are exempt from the zone-of-pain diagnosis ----
+
+    [Fact]
+    public void ConcreteDataOnlyCoversConstructorOnlyExceptionAndEnumerationTypes()
+    {
+        const string source = """
+            namespace App.Errors
+            {
+                public class NotFoundException : System.Exception
+                {
+                    public NotFoundException(string message) : base(message) { }
+                    public string Describe() => Message;
+                }
+                public class Money
+                {
+                    public Money(int amount) { Amount = amount; }
+                    public int Amount { get; }
+                }
+                public abstract class Enumeration { }
+                public class Colors : Enumeration
+                {
+                    public static string Parse(string value) => value;
+                }
+                public class ColorEnumeration
+                {
+                    public static string Parse(string value) => value;
+                }
+            }
+            namespace App.Services
+            {
+                public class Pricing
+                {
+                    public Pricing(int rate) { Rate = rate; }
+                    public int Rate { get; }
+                    public int Apply(int amount) => amount * Rate;
+                }
+            }
+            """;
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = source });
+        // Money has only a constructor (it fills the data in); NotFoundException and ColorEnumeration carry
+        // a data-holder suffix; Colors is named freely but derives from Enumeration.
+        Assert.True(r.Namespaces.First(n => n.Name == "App.Errors").ConcreteDataOnly);
+        // A constructor does not hide real behavior: Pricing.Apply keeps its namespace a logic one.
+        Assert.False(r.Namespaces.First(n => n.Name == "App.Services").ConcreteDataOnly);
+    }
+
+    // ---- the bounded diagnosis pool reports what it leaves out ----
+
+    private static string DeepMethods(int count) =>
+        "namespace N;\npublic class Deep\n{\n" + string.Concat(Enumerable.Range(0, count).Select(i =>
+            $"    public void M{i}(int x) {{ if (x > 0) {{ if (x > 1) {{ if (x > 2) {{ if (x > 3) {{ System.Console.WriteLine(x); }} }} }} }} }}\n"))
+        + "}\n";
+
+    [Fact]
+    public void MetaCountsMethodDiagnosesBeyondTheCandidatePool()
+    {
+        // 60 deeply nested methods, a candidate pool of max(50, --top 50) = 50.
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = DeepMethods(60) });
+        Assert.Equal(50, r.Diagnoses.Count(d => d.Kind == "deep-nesting"));
+        Assert.Equal(10, r.Meta.MethodDiagnosesOmitted);
+    }
+
+    [Fact]
+    public void MetaReportsNoOmittedDiagnosesWhenThePoolHoldsThemAll()
+    {
+        var r = TestSupport.Analyze(new Dictionary<string, string> { ["src.cs"] = DeepMethods(5) });
+        Assert.Equal(5, r.Diagnoses.Count(d => d.Kind == "deep-nesting"));
+        Assert.Equal(0, r.Meta.MethodDiagnosesOmitted);
+    }
 }
